@@ -163,11 +163,12 @@ def test_two_month_chain_july_to_august():
     report = validate(inp8, res8.assignments)
     assert report.ok, [v.message for v in report.violations]
 
-    # nurses who worked the July 31 night must be free on Aug 1-2
+    # nurses who worked the July 31 night must be free on Aug 1 (the 24h floor);
+    # Aug 2 is workable for asistente under the flat 16h rule (decided 2026-10-18)
     blocked = {a.nurse_id for a in july31_nights}
     for a in res8.assignments:
         if a.nurse_id in blocked:
-            assert a.date >= dt.date(2026, 8, 3), (a.nurse_id, a.date)
+            assert a.date >= dt.date(2026, 8, 2), (a.nurse_id, a.date)
 
     # no hours from July's boundary night appear in August; targets hit exactly
     for nid, t in res8.totals.items():
