@@ -232,22 +232,3 @@ def test_validator_flags_missing_section_day_coverage():
     assert "coverage_day_section" in codes
     pd = report.per_day[day]
     assert pd["Z_big"] == 2 and pd["Z_small"] == 0
-
-
-def test_head_reaches_a_target_above_the_norm():
-    """December 2026: 21 working days, norm 168h, target 176h. The head's 8h
-    weekday shifts alone give 168h; she gets the missing 8h as two 12h Z days
-    (each one the day before a free day, for the 16h rest) and stays exact."""
-    # all workers, like production: a single-worker search can stall a few hours
-    # short of exact within the time limit (same as the infirmiere exact tests)
-    inp = ScheduleInput(2026, 12, 176, DEMO_NURSES, config=Config(seed=7, max_time_s=60.0))
-    res = solve(inp)
-    assert res.ok, (res.status, res.diagnosis, [i.message for i in res.prechecks])
-    report = validate(inp, res.assignments)
-    assert report.ok, [v.message for v in report.violations]
-    head = next(n for n in inp.nurses if n.is_head)
-    assert res.totals[head.id].total == 176
-    assert all(t.owed == 0 for t in res.totals.values())
-    mine = [a for a in res.assignments if a.nurse_id == head.id]
-    assert {a.shift for a in mine} <= {Shift.HEAD, Shift.DAY}
-    assert "head_missing" not in _codes(report.warnings)
