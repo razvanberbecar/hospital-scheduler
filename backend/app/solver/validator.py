@@ -324,13 +324,10 @@ def validate(inp: ScheduleInput, assignments: list[Assignment]) -> Report:
                     f"{n.name}: totalul de {t.total}h față de ținta lunară de {t.effective_target}h diferă cu "
                     f"{t.owed:+d}h - în afara toleranței de ±{cfg.band}h.", nurse_id=n.id))
         elif t.owed != 0:
-            # everyone should land exactly on target (infirmiere decided
-            # 2026-11-19, asistente 2026-12-15); a gap left only because the month
-            # is too tight stays a warning
+            # infirmiere should land exactly on target (decided 2026-11-19); a gap
+            # left only because the month is too tight stays a warning
             exact = (" Infirmierele trebuie să aibă exact numărul de ore al lunii; corectează "
-                     "de mână dacă se poate.") if is_aide else (
-                     " Fiecare asistentă trebuie să aibă exact numărul de ore ales pentru lună; "
-                     "corectează de mână dacă se poate.")
+                     "de mână dacă se poate.") if is_aide else ""
             W(Issue("warning", "target_missed",
                     f"{n.name}: nu a atins ținta lunară cu {t.owed:+d}h "
                     f"(total {t.total}h față de ținta de {t.effective_target}h).{exact}",

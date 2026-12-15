@@ -283,6 +283,15 @@ def run_prechecks(inp: ScheduleInput) -> list[Issue]:
                                     f"weekend/sărbătoare disponibile (maxim {avail * 12}h). Redu "
                                     f"concediul sau scoate-o de pe grafic.", nurse_id=n.id))
 
+    # --- head nurse arithmetic ----------------------------------------------
+    for h in heads:
+        total = 8 * wd  # worked on working days + 8h credit per Co day == 8 x wd always
+        owed = inp.effective_target(h.id) - total
+        if owed != 0:
+            issues.append(Issue("warning", "head_owed",
+                                f"{h.name} (asistentă șefă) lucrează doar ture de 8h în zilele lucrătoare: totalul fix "
+                                f"de {total}h față de ținta lunară de {inp.effective_target(h.id)}h diferă cu {owed:+d}h.",
+                                nurse_id=h.id))
 
     # --- leave crunches (plan 4: relaxed-rule thresholds) ---------------------
     issues.extend(_leave_crunch_issues(inp, holidays))

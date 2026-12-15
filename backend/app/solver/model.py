@@ -2,9 +2,8 @@
 
 Decision variables per non-head nurse and day: DAY / NIGHT / KITCHEN booleans
 plus two top-up booleans (4h and 8h variants; at most one top-up per month).
-The head nurse (asistente) defaults to an 8h H on every working day; a few
-booleans of her own (Z instead of H, a weekend Z, a day off) let the solver move
-her onto the exact monthly target as well.
+The head nurse is not a decision variable - her weekday 8h shifts are fixed
+constants added to the result.
 """
 from __future__ import annotations
 
@@ -46,8 +45,7 @@ class SolveResult:
 
 
 def _head_assignments(inp: ScheduleInput, head: Nurse, holidays: set[dt.date]) -> list[Assignment]:
-    """The head nurse's default schedule, used by the infeasibility diagnosis
-    (solve() itself lets her move off it to hit the target). An 8h H shift on
+    """The head nurse's fixed schedule. She is auto-assigned an 8h H shift on
     every working day (skipping leave/holidays), but a locked head cell wins for
     its day: the locked assignment is emitted instead, and no auto-H that day.
     Locked head cells may be Z/N/K/T/H and may fall on a weekend."""
@@ -96,46 +94,14 @@ def solve(inp: ScheduleInput, skip_prechecks: bool = False) -> SolveResult:
     workers = [n for n in inp.nurses if not n.is_head]
     night_min = per_nurse_night_minimum(inp, holidays)
 
-    m = cp_model.CpModel()
-
-    # --- head nurse (asistente) ------------------------------------------------
-    # Her default is the 8h H on every working day; a locked cell wins for its day
-    # and Co days are empty (8h credit). She too must land exactly on the target
-    # (decided 2026-12-15), so the solver may change her other days:
-    #   head_hz[di]   working day on a 12h Z instead of the H   (+4h)
-    #   head_hoff[di] working day without her                    (-8h)
-    #   head_hwz[di]  weekend/holiday on a 12h Z                 (+12h)
-    # Her Z counts toward the day coverage of her section like anyone's.
-    head_locked: dict[int, Assignment] = {}
-    head_hz: dict[int, cp_model.IntVar] = {}
-    head_hoff: dict[int, cp_model.IntVar] = {}
-    head_hwz: dict[int, cp_model.IntVar] = {}
+    # The head nurse is not a decision variable: fix her schedule up front so a
+    # locked head Z/N can feed the per-section coverage sums as a constant.
+    head_by_day: dict[dt.date, Assignment] = {}
     if head is not None:
-        head_unavail = inp.unavailable_of(head.id, holidays)
-        head_locks = {lock.date: lock for lock in inp.locks if lock.nurse_id == head.id}
-        for di, day in enumerate(dates):
-            if day in inp.leave_of(head.id):
-                continue
-            if day in head_locks:
-                head_locked[di] = head_locks[day]
-            elif not cal.is_offday(day, holidays):
-                head_hz[di] = m.NewBoolVar(f"headZ_{di}")
-                head_hoff[di] = m.NewBoolVar(f"headOff_{di}")
-                m.AddAtMostOne([head_hz[di], head_hoff[di]])
-            elif day not in head_unavail:
-                head_hwz[di] = m.NewBoolVar(f"headWZ_{di}")
+        for a in _head_assignments(inp, head, holidays):
+            head_by_day[a.date] = a
 
-    def head_holds(di: int, shift: Shift):
-        """1/0 constant or BoolVar: the head holds `shift` on day di."""
-        locked = head_locked.get(di)
-        if locked is not None:
-            return 1 if locked.shift is shift else 0
-        if shift is Shift.DAY:
-            v = head_hz.get(di)
-            if v is None:
-                v = head_hwz.get(di)
-            return v if v is not None else 0
-        return 0
+    m = cp_model.CpModel()
     x: dict[tuple[int, int, Shift], cp_model.IntVar] = {}
     t4: dict[tuple[int, int], cp_model.IntVar] = {}
     t8: dict[tuple[int, int], cp_model.IntVar] = {}
@@ -175,9 +141,9 @@ def solve(inp: ScheduleInput, skip_prechecks: bool = False) -> SolveResult:
 
     # --- locked cells (M3 editor): pin the matching variable when it exists ---
     # A lock whose variable is absent (nurse on leave, non-kitchen-capable K,
-    # etc.) is skipped silently - the validator flags the mismatch. The head's
-    # locks are applied in the head block above (a locked head cell wins over
-    # her variables that day).
+    # etc.) is skipped silently - the validator flags the mismatch. The head
+    # nurse has no decision variables; her locks are applied in
+    # _head_assignments (a locked head cell wins over the auto-H that day).
     lock_index = {day: di for di, day in enumerate(dates)}
     for lock in inp.locks:
         di = lock_index.get(lock.date)
@@ -370,18 +336,20 @@ def solve(inp: ScheduleInput, skip_prechecks: bool = False) -> SolveResult:
         # monthly target forces 3-4 Z on most days (nights are fixed at 2, so days
         # carry the surplus), so the cap is a plain hard 4. Night (N): exactly
         # 2/day total, one per section preferred but the 2+0 / 0+2 split allowed
-        # under penalty (night_section_exc). Exactly one kitchen. The head's Z
-        # (a variable, or a locked constant) and a locked head N/K count toward
-        # the relevant sum.
-        head_section = head.section if head is not None else None
+        # under penalty (night_section_exc). Exactly one kitchen. A locked head
+        # Z/N/K counts as a constant toward the relevant sum.
+        section_of = {n.id: n.section for n in inp.nurses}
         for di, day in enumerate(dates):
             zvars = [x[k] for n in workers if (k := (n.id, di, Shift.DAY)) in x]
             nvars = [x[k] for n in workers if (k := (n.id, di, Shift.NIGHT)) in x]
             kvars = [x[k] for n in workers if (k := (n.id, di, Shift.KITCHEN)) in x]
+            head_a = head_by_day.get(day)
+            head_shift = head_a.shift if head_a is not None else None
+            head_section = section_of.get(head_a.nurse_id) if head_a is not None else None
             # total-based counts (head Z/N/K also occupies a slot)
-            head_z = head_holds(di, Shift.DAY)
-            head_n = head_holds(di, Shift.NIGHT)
-            head_k = head_holds(di, Shift.KITCHEN)
+            head_z = 1 if head_shift is Shift.DAY else 0
+            head_n = 1 if head_shift is Shift.NIGHT else 0
+            head_k = 1 if head_shift is Shift.KITCHEN else 0
             # exactly two nights and exactly one kitchen every day
             m.Add(sum(nvars) + head_n == 2)
             m.Add(sum(kvars) + head_k == 1)
@@ -470,69 +438,6 @@ def solve(inp: ScheduleInput, skip_prechecks: bool = False) -> SolveResult:
         ab = m.NewIntVar(0, cfg.band, f"absowed_{n.id}")
         m.AddAbsEquality(ab, owed)
         absowed[n.id] = ab
-
-    head_terms = []
-    if head is not None:
-        # rest: after a Z only a night may follow the next day, and the day after
-        # a night is never worked. She takes no nights from the solver, so a Z or
-        # a night (locked, or from last month's tail) leaves the next day free.
-        def head_free(di: int, when) -> None:
-            """Force day di free when `when` (1 or a BoolVar) holds."""
-            if di >= D or di in head_locked:
-                if di < D and isinstance(when, cp_model.IntVar) \
-                        and head_locked[di].shift is not Shift.NIGHT:
-                    m.Add(when == 0)  # a locked next-day shift rules the Z out
-                return
-            for v, free_value in ((head_hoff.get(di), 1), (head_hwz.get(di), 0)):
-                if v is None:
-                    continue
-                if isinstance(when, cp_model.IntVar):
-                    m.Add(v == free_value).OnlyEnforceIf(when)
-                elif when:
-                    m.Add(v == free_value)
-
-        tail = inp.prev_tail.get(head.id, {})
-        if tail.get(dates[0] - dt.timedelta(days=1)) in (Shift.DAY, Shift.NIGHT):
-            head_free(0, 1)
-        for di in range(D):
-            locked = head_locked.get(di)
-            if locked is not None:
-                if locked.shift in (Shift.DAY, Shift.NIGHT):
-                    head_free(di + 1, 1)
-                continue
-            z = head_holds(di, Shift.DAY)
-            if isinstance(z, cp_model.IntVar):
-                head_free(di + 1, z)
-
-        # hours: H 8h by default on working days, adjusted by the variables
-        h_normal, h_weekend = [], []
-        for di, day in enumerate(dates):
-            locked = head_locked.get(di)
-            if locked is not None:
-                h_normal.append(locked.normal_hours)
-                h_weekend.append(locked.weekend_hours)
-                continue
-            nh, wh = cal.shift_hours(day, Shift.DAY, 12, holidays, inp.staff_type)
-            if di in head_hz:
-                h_normal.append(8 + (nh - 8) * head_hz[di] - 8 * head_hoff[di])
-                h_weekend.append(wh * head_hz[di])
-            elif di in head_hwz:
-                h_normal.append(nh * head_hwz[di])
-                h_weekend.append(wh * head_hwz[di])
-        hn = m.NewIntVar(0, HOURS_UB, "normal_head")
-        hw = m.NewIntVar(0, HOURS_UB, "weekend_head")
-        m.Add(hn == sum(h_normal))
-        m.Add(hw == sum(h_weekend))
-        m.Add(hw <= hn)
-        h_owed = m.NewIntVar(-HOURS_UB, HOURS_UB, "owed_head")
-        m.Add(h_owed == inp.effective_target(head.id)
-              - (hn + hw + 8 * len(inp.leave_of(head.id))))
-        h_ab = m.NewIntVar(0, HOURS_UB, "absowed_head")
-        m.AddAbsEquality(h_ab, h_owed)
-        absowed[head.id] = h_ab
-        head_terms = [cfg.w_head_long * sum(head_hz.values()),
-                      cfg.w_head_weekend * sum(head_hwz.values()),
-                      cfg.w_head_off * sum(head_hoff.values())]
 
     # --- soft patterns -----------------------------------------------------------
     kitchen_run_exc, cluster_exc = [], []
@@ -653,9 +558,9 @@ def solve(inp: ScheduleInput, skip_prechecks: bool = False) -> SolveResult:
             objective_terms.append(cfg.w_eight_fair * ag)
 
     # --- objective ------------------------------------------------------------------
-    # everyone must hit her target exactly (w_dev is near-hard, both staff types)
-    objective_terms.append(cfg.w_dev * sum(absowed.values()))
-    objective_terms.extend(head_terms)
+    # infirmiere must hit their target exactly (w_dev_aide, near-hard); asistente
+    # keep the softer per-hour weight
+    objective_terms.append((cfg.w_dev_aide if is_aide else cfg.w_dev) * sum(absowed.values()))
     if request_pen_terms:
         objective_terms.append(cfg.w_request * sum(request_pen_terms))
     all_tops = list(t4.values()) + list(t8.values())
@@ -709,16 +614,7 @@ def solve(inp: ScheduleInput, skip_prechecks: bool = False) -> SolveResult:
             for tv, dur in ((t4.get((n.id, di)), 4), (t8.get((n.id, di)), 8)):
                 if tv is not None and solver.Value(tv):
                     assignments.append(Assignment(n.id, day, Shift.TOPUP, dur, dur, 0))
-    if head is not None:
-        for di, day in enumerate(dates):
-            if di in head_locked:
-                assignments.append(head_locked[di])
-            elif (di in head_hz and solver.Value(head_hz[di])) or \
-                    (di in head_hwz and solver.Value(head_hwz[di])):
-                nh, wh = cal.shift_hours(day, Shift.DAY, 12, holidays, inp.staff_type)
-                assignments.append(Assignment(head.id, day, Shift.DAY, 12, nh, wh))
-            elif di in head_hoff and not solver.Value(head_hoff[di]):
-                assignments.append(Assignment(head.id, day, Shift.HEAD, 8, 8, 0))
+    assignments.extend(head_by_day.values())
     assignments.sort(key=lambda a: (a.date, a.nurse_id))
 
     assigned_shift = {(a.nurse_id, a.date): a.shift for a in assignments}
@@ -793,8 +689,7 @@ def _diagnose(inp: ScheduleInput, holidays: set[dt.date],
                 x[n.id, di, Shift.KITCHEN] = m.NewBoolVar(f"K_{n.id}_{di}")
 
     # Plan 3 (B): respect locks so a manager-covered day is not reported short.
-    # The diagnosis keeps the head on her default schedule (H on working days, no
-    # extra Z - conservative); her locked Z/N/K fold into the coverage sums as
+    # The head has no variables; her locked Z/N/K fold into the coverage sums as
     # constants (below), while worker locks pin the matching variable when present.
     heads = [] if is_aide else [n for n in inp.nurses if n.is_head]
     head = heads[0] if heads else None
