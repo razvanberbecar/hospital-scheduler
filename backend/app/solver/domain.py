@@ -187,8 +187,13 @@ class ScheduleInput:
     def effective_target(self, nurse_id: int) -> int:
         """The hour target this nurse aims for.
 
-        A nurse with Co (concediu) does less overtime than a colleague who works
-        the whole month (decided 2026-09-15): the overtime portion - the part of
+        Infirmiere: exactly base_target - the number the manager picks when
+        creating the schedule - for every aide, Co or not (decided 2026-12-15:
+        each infirmiera's total, worked hours plus the 8h credit per Co day, must
+        equal that number exactly).
+
+        Asistente: a nurse with Co (concediu) does less overtime than a colleague
+        who works the whole month (decided 2026-09-15): the overtime portion - the part of
         base_target above the month's working-days norm (working_days x 8) - is
         scaled down in proportion to her Co days, so every Co day sheds a slice of
         it and a full month of Co removes it entirely. A nurse with no Co keeps
@@ -198,6 +203,8 @@ class ScheduleInput:
         hour debt - each stands alone, nothing rolls into the next.
         """
         from . import calendar as cal  # local: calendar imports domain
+        if self.staff_type == STAFF_AIDE:
+            return self.base_target
         co_days = len(self.leave_of(nurse_id))
         if co_days == 0:
             return self.base_target

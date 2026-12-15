@@ -1,4 +1,4 @@
-"""Co (concediu) reduces overtime, proportionally, for both staff types.
+"""Co (concediu) reduces overtime, proportionally - asistente only.
 
 Decided 2026-09-15: a nurse who takes leave should not carry the same overtime
 as one who worked the whole month. The overtime portion of the target - the part
@@ -8,12 +8,14 @@ each Co day sheds a slice of it and a full month of Co removes it. A nurse with
 no Co keeps the full base_target. When the target is at or below the norm there is
 no overtime to scale and everyone keeps base_target - which is why the whole
 existing golden-month suite (July 2026, base_target 184 == norm) is unaffected.
+
+Infirmiere dropped the rule on 2026-12-15: every aide, Co or not, must total
+exactly the number picked for the month.
 """
 from __future__ import annotations
 
 import datetime as dt
 
-import pytest
 
 from app.solver import calendar as cal
 from app.solver.cli import DEMO_NURSES
@@ -80,13 +82,13 @@ def test_target_below_norm_is_left_alone():
     assert inp.effective_target(1) == AUG_NORM - 8
 
 
-def test_infirmiere_use_the_same_rule():
-    # Scope is all staff (decided 2026-09-15): the aide pool sees it identically.
+def test_infirmiere_keep_the_exact_target_with_leave():
+    # Decided 2026-12-15: an infirmiera's target is the month's number, Co or not.
     aides = [Nurse(i, f"Infirmiera {i}", section="") for i in range(1, 9)]
     inp = ScheduleInput(2026, 8, 184, aides, staff_type=STAFF_AIDE,
                         leave={1: co(10)}, holidays=AUG_HOLIDAYS)
-    assert inp.effective_target(1) == 184 - round(16 * 10 / 21)  # 176
-    assert inp.effective_target(2) == 184                        # no Co
+    assert inp.effective_target(1) == 184
+    assert inp.effective_target(2) == 184
 
 
 # --- end to end: a valid schedule honours the reduced target ---------------
@@ -98,18 +100,13 @@ def test_infirmiere_use_the_same_rule():
 _ASISTENTE = [n for n in DEMO_NURSES if not n.is_head]
 
 
-@pytest.mark.parametrize("staff_type,nurses", [
-    ("asistenta", _ASISTENTE),
-    (STAFF_AIDE, [Nurse(i, f"Infirmiera {i}", section="") for i in range(1, 9)]),
-])
-def test_solver_produces_valid_schedule_with_reduced_targets(staff_type, nurses):
+def test_solver_produces_valid_schedule_with_reduced_targets():
     # workers=1 for a reproducible solve (seed alone is not enough - see the
     # solver-nondeterminism note). base_target 184 in August carries real
     # overtime, so the leave nurse's target is genuinely reduced.
     cfg = Config(seed=7, max_time_s=60.0, workers=1)
     leave = {1: co(5)}
-    inp = ScheduleInput(2026, 8, 184, nurses, staff_type=staff_type,
-                        leave=leave, holidays=AUG_HOLIDAYS, config=cfg)
+    inp = ScheduleInput(2026, 8, 184, _ASISTENTE, leave=leave, holidays=AUG_HOLIDAYS, config=cfg)
     res = solve(inp)
     assert res.ok, (res.status, res.diagnosis, [i.message for i in res.prechecks])
     report = validate(inp, res.assignments)
@@ -119,7 +116,24 @@ def test_solver_produces_valid_schedule_with_reduced_targets(staff_type, nurses)
     worked_t = res.totals[2]    # no Co -> full base target
     assert co_t.effective_target == 180
     assert worked_t.effective_target == 184
-    assert co_t.effective_target < worked_t.effective_target
     # both land inside the band, so the leave nurse really does less overtime
     # (her total sits near 180, the worked nurse's near 184).
     assert abs(co_t.owed) <= cfg.band and abs(worked_t.owed) <= cfg.band
+
+
+def test_infirmiere_with_leave_land_exactly_on_the_chosen_hours():
+    """Decided 2026-12-15: 184h in August (16h above the 168h norm) means 184h
+    for every aide, the ones on Co included - no reduced target. All workers,
+    like production and the other infirmiere exact-hours tests."""
+    aides = [Nurse(i, f"Infirmiera {i}", section="") for i in range(1, 9)]
+    inp = ScheduleInput(2026, 8, 184, aides, staff_type=STAFF_AIDE,
+                        leave={1: co(5), 4: co(10)}, holidays=AUG_HOLIDAYS,
+                        config=Config(seed=7, max_time_s=60.0))
+    res = solve(inp)
+    assert res.ok, (res.status, res.diagnosis, [i.message for i in res.prechecks])
+    report = validate(inp, res.assignments)
+    assert report.ok, [v.message for v in report.violations]
+    for nid, t in res.totals.items():
+        assert t.effective_target == 184
+        assert t.owed == 0, (nid, t.total)
+    assert "target_missed" not in {w.code for w in report.warnings}
