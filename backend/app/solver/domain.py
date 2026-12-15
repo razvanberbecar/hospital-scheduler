@@ -111,15 +111,15 @@ class Config:
     max_det_time: float | None = None
     workers: int = 8
     # objective weights, roughly an order of magnitude apart (priority list)
-    w_dev: int = 1_000            # per hour of |target deviation|
-    # Infirmiere only: per hour of |target deviation|. Each infirmiera must land
-    # EXACTLY on her monthly target (decided 2026-11-19), so a missed hour costs
-    # as much as the hard floors (W_HARD in model.py) and outranks every soft
-    # term - weekend/8h fairness, top-ups, and the 2Z+1N swap and block breaks,
-    # which the owner accepts when they are what makes the hours exact. When a
+    # Per hour of |target deviation|, both staff types. Everyone must land EXACTLY
+    # on her monthly target (infirmiere decided 2026-11-19, asistente and their
+    # head 2026-12-15), so a missed hour costs as much as the hard floors (W_HARD
+    # in model.py) and outranks every soft term - weekend/8h fairness, top-ups,
+    # the 1+1 night split, requests, and the infirmiere 2Z+1N swap and block
+    # breaks, which are accepted when they are what makes the hours exact. When a
     # month is too tight for exact hours the solver gets as close as it can and
     # the gap stays a warning (approval still allowed), as decided.
-    w_dev_aide: int = 100_000
+    w_dev: int = 100_000
     w_request: int = 500          # per denied request (below targets, above top-ups)
     w_topup: int = 300            # per top-up used
     # The 100%-bonus (weekend/holiday) hours are shared in proportion to how much
@@ -143,23 +143,23 @@ class Config:
     w_cluster: int = 20           # >5 working days in any 7-day window
     w_kspread: int = 10           # kitchen-count spread among kitchen-capable
     # Infirmiere only: cost per day where the daily 8h slot is swapped for a
-    # second Z (1Z+1N+1x8 -> 2Z+1N). w_dev is 1000/hour, so a swap (adds 4h of
-    # capacity) is chosen only when it saves >=2h of total deviation or coverage
-    # is otherwise infeasible from leave.
+    # second Z (1Z+1N+1x8 -> 2Z+1N). Far below an hour of deviation (w_dev), so a
+    # swap is taken whenever it makes the hours exact or leave leaves no other
+    # way to cover the day, and avoided otherwise.
     w_eight_swap: int = 2000
     # Infirmiere only: work comes in 8 -> Z -> N blocks on three consecutive days,
     # followed by 48h off (decided 2026-11-18). A Z that is not preceded by the
     # block's 8h shift - the second Z of a 2Z+1N swap day, or the Z the day after a
     # swap day - is the one tolerated break of the block, allowed only around a
     # swap day and penalised per occurrence. Well above the minor soft terms, but
-    # below an hour of target deviation (w_dev_aide): exact hours come first
+    # below an hour of target deviation (w_dev): exact hours come first
     # (decided 2026-11-19), so a block is broken when coverage, leave or the exact
     # hour target forces it - never for fairness.
     w_aide_block_break: int = 20_000
     # Asistente only: cost per day+section where a section has no night nurse (the
     # 2+0 / 0+2 split). Nights are exactly 2/day and 1+1 across the two sections is
     # the norm; this makes the solver keep 1+1 unless the imbalance is needed to
-    # hit hour targets or cover leave. DELIBERATELY below w_dev (1000/hour): an
+    # hit hour targets or cover leave. DELIBERATELY far below w_dev (per hour): an
     # hour target must never be missed just to preserve 1+1, so a 2+0 day is taken
     # whenever it strictly helps the hours, and 1+1 wins only when target-neutral.
     # No 4th-day penalty: with nights fixed at 2, everyone reaching the monthly
@@ -168,6 +168,17 @@ class Config:
     # costlier feasible solutions. The day cap stays a hard 4; the day shift simply
     # carries the surplus the nights no longer do.
     w_night_section: int = 600
+    # Asistente head nurse (decided 2026-12-15: she too lands exactly on the
+    # month's target). Her default is the 8h H on every working day, which only
+    # ever gives the norm (working_days x 8). The difference to the target is made
+    # up, cheapest first, by a 12h Z instead of the H on a working day (+4h; the
+    # next day must then be free, so in practice the day before a weekend or a
+    # holiday), a 12h Z on a weekend/holiday (+12h), and, only when the target is
+    # below the norm or rest forces it, a working day without her (-8h, the
+    # head_missing warning). All far below an hour of deviation (w_dev).
+    w_head_long: int = 50          # per working day on Z instead of H
+    w_head_weekend: int = 200      # per weekend/holiday Z
+    w_head_off: int = 1_000        # per working day without her (not Co)
 
 
 @dataclass
@@ -187,17 +198,23 @@ class ScheduleInput:
     def effective_target(self, nurse_id: int) -> int:
         """The hour target this nurse aims for.
 
-        A nurse with Co (concediu) does less overtime than a colleague who works
-        the whole month (decided 2026-09-15): the overtime portion - the part of
-        base_target above the month's working-days norm (working_days x 8) - is
-        scaled down in proportion to her Co days, so every Co day sheds a slice of
-        it and a full month of Co removes it entirely. A nurse with no Co keeps
-        the full base_target, so vacationers never carry the same overtime as the
-        ones who worked all month. When base_target is at or below the norm there
+        Asistente: exactly base_target - the number the manager picks when
+        creating the schedule - for every nurse, the head included and Co or not
+        (decided 2026-12-15: each asistenta's total, worked hours plus the 8h
+        credit per Co day, must equal that number exactly).
+
+        Infirmiere: an aide with Co (concediu) does less overtime than a colleague
+        who works the whole month (decided 2026-09-15): the overtime portion - the
+        part of base_target above the month's working-days norm (working_days x 8)
+        - is scaled down in proportion to her Co days, so every Co day sheds a
+        slice of it and a full month of Co removes it entirely. An aide with no Co
+        keeps the full base_target. When base_target is at or below the norm there
         is no overtime to scale and everyone keeps base_target. Months carry no
         hour debt - each stands alone, nothing rolls into the next.
         """
         from . import calendar as cal  # local: calendar imports domain
+        if self.staff_type != STAFF_AIDE:
+            return self.base_target
         co_days = len(self.leave_of(nurse_id))
         if co_days == 0:
             return self.base_target
